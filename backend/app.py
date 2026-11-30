@@ -321,5 +321,9 @@ app.register_blueprint(make_admin_blueprint(db))
 from booking_api import make_booking_blueprint
 app.register_blueprint(make_booking_blueprint(db))
 
+
+from recommendation_api import make_recommendation_blueprint
+app.register_blueprint(make_recommendation_blueprint(db))
+
 if __name__ == '__main__':
     app.run(debug=True, port=5000)
