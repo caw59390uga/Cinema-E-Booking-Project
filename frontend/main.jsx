@@ -36,6 +36,13 @@ function PageMessage({ text }) {
   );
 }
 
+// Shows a showtime (an ISO time ending in Z) in the visitor's own time zone.
+function formatShowtime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
 // Sends the user to another page (used by the route guards).
 function Redirect({ to, navigate, notice, notify }) {
   useEffect(() => {
@@ -87,6 +94,7 @@ function App() {
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState(null);
   const [bookingMovie, setBookingMovie] = useState(null);
+  const [bookingShowtimeId, setBookingShowtimeId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -238,7 +246,7 @@ function App() {
         return <Redirect to="/" navigate={navigate}
           notice="That page is for administrators only." notify={showToast} />;
       }
-      return <AdminHome user={auth.user} navigate={navigate} onLogout={handleLogout} />;
+      return <AdminHome user={auth.user} navigate={navigate} onLogout={handleLogout} token={auth.token} />;
     }
 
     if (path === "/favorites") {
@@ -254,7 +262,11 @@ function App() {
       return (
         <BookingPage
           movie={bookingMovie}
-          onBack={() => setBookingMovie(null)}
+          auth={auth}
+          navigate={navigate}
+          notify={showToast}
+          initialShowtimeId={bookingShowtimeId}
+          onBack={() => { setBookingMovie(null); setBookingShowtimeId(null); }}
         />
       );
     }
@@ -530,9 +542,10 @@ function App() {
           signedIn={auth.isAuthenticated}
           onToggleFavorite={() => toggleFavorite(selected)}
           onClose={() => setSelected(null)}
-          onBook={() => {
+          onBook={(showtimeId) => {
             setSelected(null);
             setBookingMovie(selected);
+            setBookingShowtimeId(typeof showtimeId === "string" ? showtimeId : null);
           }}
         />
       )}
@@ -693,16 +706,20 @@ function MovieModal({ movie, onClose, onBook, isFavorite, signedIn, onToggleFavo
 
           <div className="showtimes">
 
-            <h3>Today's Showtimes</h3>
+            <h3>Upcoming Showtimes</h3>
 
             <div className="times">
 
-              {(movie.showtimes || []).map((time) => (
+              {(movie.showtimes || []).length === 0 && (
+                <p className="description">No showtimes scheduled yet.</p>
+              )}
+
+              {(movie.showtimes || []).slice(0, 8).map((st) => (
                 <button
-                  key={time}
-                  onClick={onBook}
+                  key={st.showtime_id}
+                  onClick={() => onBook(st.showtime_id)}
                 >
-                  {time}
+                  {formatShowtime(st.start_time)}
                 </button>
               ))}
 
@@ -712,7 +729,7 @@ function MovieModal({ movie, onClose, onBook, isFavorite, signedIn, onToggleFavo
 
           <button
             className="trailer-btn"
-            onClick={onBook}
+            onClick={() => onBook()}
           >
             <CalendarDays size={16} />
             Continue to Booking
