@@ -51,6 +51,19 @@ PRICING  (collection "settings", one document with settingsId "pricing")
 
 PROMOTION  (collection "promotions")
 { promotionId, code (unique, uppercase), discountPercent, validFrom, validUntil }
+
+----------------------------- FINAL DEMO ADDITIONS -----------------------------
+ORDER  (collection "orders")
+{ orderId, bookingNumber (unique, e.g. "CNM-4F2A91BC"), userId, status ("Confirmed"|"Cancelled"),
+  createdAt,
+  showtimeId, tmdb_id, movieTitle, posterUrl, showroomName, startTime, endTime,
+      (a copy of the movie/showing details, so order history stays correct if they change later)
+  tickets: [{ticketNumber, seatId, category, price}],
+  subtotal, bookingFee, taxRate, tax, total,
+  payment: {method ("saved_card"|"new_card"), cardType, last4, reference},
+      (the full card number and the CVV are NEVER stored in an order)
+  email (where the confirmation goes), cancelledAt, refund: {amount, reference} }
+The seats of an order are rows in "bookings" with status "booked" and orderId = the order.
 """
 import re
 import uuid
@@ -74,6 +87,11 @@ MOVIE_GENRES = ("Action", "Comedy", "Drama", "Sci-Fi", "Horror", "Romance")
 TICKET_TYPES = ("Adult", "Child", "Senior")
 DEFAULT_PRICING = {"prices": {"Adult": 13.50, "Child": 9.00, "Senior": 11.00},
                    "bookingFee": 2.50, "taxRate": 0.08}
+
+# ---- Final demo constants ----
+CANCEL_CUTOFF_MINUTES = 60           # tickets can be cancelled up to 60 minutes before showtime
+ORDER_STATUSES = ("Confirmed", "Cancelled")
+CARD_TYPES = ("Visa", "Mastercard", "Amex", "Discover")
 
 # TIME HELPERS - everything is stored as UTC (pymongo hands datetimes back as naive UTC)
 def utcnow():
@@ -205,6 +223,13 @@ def ensure_indexes(db):
     db["bookings"].create_index("expiresAt", expireAfterSeconds=0)
     db["promotions"].create_index("code", unique=True)
     db["settings"].create_index("settingsId", unique=True)
+
+    # ---- Final demo ----
+    db["showtimes"].create_index("startTime")                      # search by show date
+    db["orders"].create_index("orderId", unique=True)
+    db["orders"].create_index("bookingNumber", unique=True)
+    db["orders"].create_index([("userId", 1), ("createdAt", -1)])   # order history, newest first
+    db["orders"].create_index([("tmdb_id", 1), ("createdAt", -1)])  # popularity summary
 
 
 # USERS (storage only)
@@ -744,3 +769,362 @@ def get_promo_subscribers(db):
     users = db["users"].find({"promoOptIn": True, "status": "Active"},
                              {"_id": 0, "email": 1, "firstName": 1})
     return [{"email": u["email"], "first_name": u.get("firstName", "")} for u in users]
+
+
+# =====================================================================
+# ========================  FINAL DEMO  ===============================
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# ORDERS (checkout, confirmation page, order history, cancellation)
+# ---------------------------------------------------------------------
+_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+def _money(value):
+    return round(float(value), 2)
+
+
+def _seat_sort_key(seat_id):
+    match = re.fullmatch(r"([A-Z]+)(\d+)", seat_id)
+    return (match.group(1), int(match.group(2))) if match else (seat_id, 0)
+
+
+def _card_expired(expiration_date):
+    """True when a 'MM/YY' expiry is in the past (a card is good through the end of that month)."""
+    match = re.fullmatch(r"(0[1-9]|1[0-2])/(\d{2})", str(expiration_date or ""))
+    if not match:
+        return True
+    now = utcnow()
+    return (2000 + int(match.group(2)), int(match.group(1))) < (now.year, now.month)
+
+
+def format_order(order):
+    """Clean JSON for the confirmation page, the confirmation email and order history."""
+    start = order.get("startTime")
+    can_cancel = (order.get("status") == "Confirmed" and start is not None
+                  and to_naive_utc(start) - utcnow() >= timedelta(minutes=CANCEL_CUTOFF_MINUTES))
+    payment = order.get("payment") or {}
+    refund = order.get("refund")
+    tickets = order.get("tickets", [])
+    return {
+        "order_id": order.get("orderId"),
+        "booking_number": order.get("bookingNumber"),
+        "status": order.get("status"),
+        "created_at": iso_utc(order.get("createdAt")),
+        "showtime_id": order.get("showtimeId"),
+        "tmdb_id": order.get("tmdb_id"),
+        "movie_title": order.get("movieTitle", ""),
+        "poster_url": order.get("posterUrl", ""),
+        "showroom_name": order.get("showroomName", ""),
+        "start_time": iso_utc(start),
+        "end_time": iso_utc(order.get("endTime")),
+        "tickets": [{"ticket_number": t["ticketNumber"], "seat_id": t["seatId"],
+                     "category": t["category"], "price": t["price"]} for t in tickets],
+        "seats": [t["seatId"] for t in tickets],
+        "subtotal": order.get("subtotal", 0.0),
+        "booking_fee": order.get("bookingFee", 0.0),
+        "tax_rate": order.get("taxRate", 0.0),
+        "tax": order.get("tax", 0.0),
+        "total": order.get("total", 0.0),
+        "payment": {"method": payment.get("method", ""), "card_type": payment.get("cardType", ""),
+                    "last4": payment.get("last4", ""), "reference": payment.get("reference", "")},
+        "email": order.get("email", ""),
+        "cancelled_at": iso_utc(order.get("cancelledAt")),
+        "refund": {"amount": refund["amount"], "reference": refund["reference"]} if refund else None,
+        "can_cancel": can_cancel
+    }
+
+
+def _clean_ticket_request(tickets, seat_ids):
+    """Returns (counts, sorted_seats, None) or (None, None, message)."""
+    if not isinstance(tickets, dict):
+        return None, None, "Choose how many tickets of each type you want."
+    counts = {}
+    for category, count in tickets.items():
+        if category not in TICKET_TYPES:
+            return None, None, f"Unknown ticket type: {category}."
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return None, None, "Ticket counts must be whole numbers."
+        if count:
+            counts[category] = count
+    total = sum(counts.values())
+    if not 1 <= total <= MAX_SEATS_PER_BOOKING:
+        return None, None, f"Choose between 1 and {MAX_SEATS_PER_BOOKING} tickets."
+    if not isinstance(seat_ids, (list, tuple)) or not all(isinstance(s, str) for s in seat_ids):
+        return None, None, "Select your seats."
+    seats = list(dict.fromkeys(s.strip().upper() for s in seat_ids))
+    if len(seats) != total:
+        return None, None, f"Select exactly {total} seat{'s' if total != 1 else ''} to match your tickets."
+    return counts, sorted(seats, key=_seat_sort_key), None
+
+
+def _payment_details(user, payment):
+    """
+    Returns ({method, cardType, last4, reference}, None) or (None, message).
+    `payment` is {"card_id": "..."} for one of the user's saved cards, or
+    {"card_type": "Visa", "last4": "1234", "expiration_date": "12/28"} for a new card.
+    The route must strip the full card number and CVV before calling create_order.
+    """
+    if not isinstance(payment, dict):
+        return None, "Choose a payment card."
+    reference = f"PAY-{uuid.uuid4().hex[:10].upper()}"
+    card_id = payment.get("card_id")
+    if card_id:
+        card = next((c for c in user.get("savedCards", []) if c.get("cardId") == card_id), None)
+        if card is None:
+            return None, "That saved card was not found."
+        if _card_expired(card.get("expirationDate")):
+            return None, "That card has expired. Choose another card."
+        return {"method": "saved_card", "cardType": card.get("cardType", ""),
+                "last4": card.get("last4", ""), "reference": reference}, None
+    card_type, last4 = payment.get("card_type"), str(payment.get("last4", ""))
+    if card_type not in CARD_TYPES or not re.fullmatch(r"\d{4}", last4):
+        return None, "Enter a valid payment card."
+    if payment.get("expiration_date") is not None and _card_expired(payment["expiration_date"]):
+        return None, "That card has expired. Choose another card."
+    return {"method": "new_card", "cardType": card_type, "last4": last4, "reference": reference}, None
+
+
+def build_order_doc(order_id, booking_number, user_id, email, showtime, movie, showroom,
+                    counts, seats, pricing, payment, created_at=None):
+    """
+    Builds one order document (a factory: the price maths and ticket numbering live here
+    and nowhere else). `counts` is {"Adult": 2, ...}, `seats` the sorted seat ids,
+    `pricing` the result of get_pricing(), `payment` the result of _payment_details().
+    """
+    prices = pricing["prices"]
+    lines = {c: _money(counts[c] * prices[c]) for c in counts}
+    subtotal = _money(sum(lines.values()))
+    fee = _money(pricing["booking_fee"])
+    tax = _money(subtotal * pricing["tax_rate"])
+    categories = [c for c in TICKET_TYPES for _ in range(counts.get(c, 0))]
+    tickets = [{"ticketNumber": f"{booking_number}-T{i}", "seatId": seat,
+                "category": category, "price": _money(prices[category])}
+               for i, (seat, category) in enumerate(zip(seats, categories), start=1)]
+    return {
+        "orderId": order_id, "bookingNumber": booking_number, "userId": user_id,
+        "status": "Confirmed", "createdAt": created_at or utcnow(),
+        "showtimeId": showtime["showtimeId"], "tmdb_id": showtime["tmdb_id"],
+        "movieTitle": (movie or {}).get("title", ""), "posterUrl": (movie or {}).get("poster_url", ""),
+        "showroomName": (showroom or {}).get("name", ""),
+        "startTime": showtime["startTime"], "endTime": showtime["endTime"],
+        "tickets": tickets,
+        "subtotal": subtotal, "bookingFee": fee, "taxRate": pricing["tax_rate"],
+        "tax": tax, "total": _money(subtotal + fee + tax),
+        "payment": payment, "email": email,
+        "cancelledAt": None, "refund": None
+    }
+
+
+def create_order(db, user_id, showtime_id, seat_ids, tickets, email, payment):
+    """
+    Turns the user's reserved (held) seats into a confirmed order.
+      tickets = {"Adult": 2, "Child": 1}      seat_ids must match the ticket count
+      payment = {"card_id": ...} or {"card_type", "last4", "expiration_date"}
+    Prices are always recalculated here from the database; nothing the browser sends is trusted.
+    Returns (order_json, None) or (None, {"code", "message"}).
+    Error codes: user_not_found, invalid_tickets, invalid_email, showtime_not_found,
+                 showtime_started, invalid_payment, seats_not_held, order_failed.
+    """
+    def fail(code, message):
+        return None, {"code": code, "message": message}
+
+    user = db["users"].find_one({"userId": user_id}, {"_id": 0})
+    if not user:
+        return fail("user_not_found", "User not found.")
+    counts, seats, problem = _clean_ticket_request(tickets, seat_ids)
+    if problem:
+        return fail("invalid_tickets", problem)
+    email = str(email or "").strip()
+    if len(email) > 254 or not _EMAIL_RE.match(email):
+        return fail("invalid_email", "Enter a valid email address for your confirmation.")
+    showtime = db["showtimes"].find_one({"showtimeId": showtime_id}, {"_id": 0})
+    if not showtime:
+        return fail("showtime_not_found", "Showtime not found.")
+    if showtime["startTime"] <= utcnow():
+        return fail("showtime_started", "This showing has already started.")
+    pay, problem = _payment_details(user, payment)
+    if problem:
+        return fail("invalid_payment", problem)
+
+    # The seats must still be held by THIS user (a 5 minute hold may have run out).
+    purge_expired_holds(db, showtime_id)
+    mine = {"showtimeId": showtime_id, "seatId": {"$in": seats},
+            "holderId": user_id, "status": "held"}
+    expired_msg = "Your seat reservation expired or was released. Please choose your seats again."
+    if db["bookings"].count_documents(mine) != len(seats):
+        return fail("seats_not_held", expired_msg)
+
+    order_id = f"ord_{uuid.uuid4().hex[:12]}"
+    # Book the seats FIRST. This only succeeds for seats still held by this user, so two
+    # checkouts can never end up with the same seat.
+    result = db["bookings"].update_many(
+        mine, {"$set": {"status": "booked", "orderId": order_id}, "$unset": {"expiresAt": ""}})
+    if result.modified_count != len(seats):
+        db["bookings"].delete_many({"orderId": order_id, "holderId": user_id})
+        return fail("seats_not_held", expired_msg)
+
+    movie = db["movies"].find_one({"tmdb_id": showtime["tmdb_id"]}, {"_id": 0})
+    room = get_showroom(db, showtime["showroomId"])
+    pricing = get_pricing(db)
+    for _ in range(5):                       # retry only if a booking number collides
+        doc = build_order_doc(order_id, f"CNM-{uuid.uuid4().hex[:8].upper()}", user_id, email,
+                              showtime, movie, room, counts, seats, pricing, pay)
+        try:
+            db["orders"].insert_one(doc)
+            return format_order(doc), None
+        except DuplicateKeyError:
+            continue
+        except Exception:
+            break
+    # Saving the order failed: free the seats rather than leave them booked with no order.
+    db["bookings"].delete_many({"orderId": order_id, "holderId": user_id})
+    return fail("order_failed", "We couldn't save your order. Please try again.")
+
+
+def get_order(db, order_id, user_id=None):
+    """One order as JSON. Pass user_id so a user can only ever read their own orders."""
+    query = {"orderId": order_id}
+    if user_id is not None:
+        query["userId"] = user_id
+    order = db["orders"].find_one(query, {"_id": 0})
+    return format_order(order) if order else None
+
+
+def list_orders_for_user(db, user_id):
+    """Order history, newest first."""
+    orders = db["orders"].find({"userId": user_id}, {"_id": 0}).sort("createdAt", -1)
+    return [format_order(o) for o in orders]
+
+
+def cancel_order(db, order_id, user_id):
+    """
+    Cancels an order up to 60 minutes before the showing: frees the seats and records a
+    full refund. Returns (order_json, None) or (None, {"code", "message"}).
+    Error codes: not_found, already_cancelled, too_late.
+    """
+    order = db["orders"].find_one({"orderId": order_id, "userId": user_id}, {"_id": 0})
+    if not order:
+        return None, {"code": "not_found", "message": "Order not found."}
+    if order.get("status") == "Cancelled":
+        return None, {"code": "already_cancelled", "message": "This order is already cancelled."}
+    if to_naive_utc(order["startTime"]) - utcnow() < timedelta(minutes=CANCEL_CUTOFF_MINUTES):
+        return None, {"code": "too_late",
+                      "message": f"Tickets can only be cancelled up to {CANCEL_CUTOFF_MINUTES} "
+                                 "minutes before the showtime."}
+    updated = db["orders"].find_one_and_update(
+        {"orderId": order_id, "userId": user_id, "status": "Confirmed"},
+        {"$set": {"status": "Cancelled", "cancelledAt": utcnow(),
+                  "refund": {"amount": order["total"], "reference": f"RFD-{uuid.uuid4().hex[:10].upper()}"}}},
+        return_document=ReturnDocument.AFTER)
+    if updated is None:         # someone cancelled it a moment ago
+        return None, {"code": "already_cancelled", "message": "This order is already cancelled."}
+    updated.pop("_id", None)
+    db["bookings"].delete_many({"orderId": order_id, "status": "booked"})
+    return format_order(updated), None
+
+
+# ---------------------------------------------------------------------
+# SEARCH (title, category, show date)
+# ---------------------------------------------------------------------
+def local_day_bounds(date_text, tz_offset_minutes=0):
+    """
+    'YYYY-MM-DD' as the visitor sees it -> (start, end) as naive UTC.
+    tz_offset_minutes is JavaScript's  new Date().getTimezoneOffset()  (300 in New York in
+    winter, 240 in summer). Raises ValueError for a bad date.
+    """
+    day = datetime.strptime(str(date_text), "%Y-%m-%d")
+    offset = max(-840, min(840, int(tz_offset_minutes)))
+    start = day + timedelta(minutes=offset)
+    return start, start + timedelta(days=1)
+
+
+def search_movies(db, title=None, genre=None, status=None, show_date=None, tz_offset_minutes=0):
+    """
+    Raw movie documents that match ALL the filters given (leave a filter out to skip it).
+    show_date = 'YYYY-MM-DD': movies with at least one showing still to come on that day.
+    Raises ValueError for a bad date. Titles are matched as plain text, never as a pattern.
+    """
+    query = {}
+    if title and title.strip():
+        query["title"] = {"$regex": re.escape(title.strip()), "$options": "i"}
+    if genre and genre.strip():
+        query["genre"] = {"$regex": f"^{re.escape(genre.strip())}$", "$options": "i"}
+    if status and status.strip():
+        query["status"] = {"$regex": f"^{re.escape(status.strip())}$", "$options": "i"}
+    if show_date:
+        start, end = local_day_bounds(show_date, tz_offset_minutes)
+        ids = db["showtimes"].distinct(
+            "tmdb_id", {"startTime": {"$gte": max(start, utcnow()), "$lt": end}})
+        query["tmdb_id"] = {"$in": ids}
+    return list(db["movies"].find(query, {"_id": 0}))
+
+
+# ---------------------------------------------------------------------
+# RECOMMENDATION DATA (what the separate Recommendation Service may receive)
+# The rule: only summarized, non-identifiable information leaves the system.
+# Nothing below contains a name, email, phone, user id, order or booking id, seat,
+# payment detail or date of a purchase.
+# ---------------------------------------------------------------------
+def get_preference_summary(db, user_id):
+    """Anonymous taste summary: favorite titles/genres and how many bookings per genre."""
+    user = get_user_by_id(db["users"], user_id) or {}
+    favorites = list(db["movies"].find({"tmdb_id": {"$in": user.get("favorites", [])}},
+                                       {"_id": 0, "title": 1, "genre": 1}))
+    favorite_genres = {}
+    for movie in favorites:
+        genre = movie.get("genre", "Unspecified")
+        favorite_genres[genre] = favorite_genres.get(genre, 0) + 1
+
+    booked_ids = [o["tmdb_id"] for o in db["orders"].find(
+        {"userId": user_id, "status": "Confirmed"}, {"_id": 0, "tmdb_id": 1})]
+    genre_of = {m["tmdb_id"]: m.get("genre", "Unspecified") for m in db["movies"].find(
+        {"tmdb_id": {"$in": list(set(booked_ids))}}, {"_id": 0, "tmdb_id": 1, "genre": 1})}
+    booked_genres = {}
+    for tmdb_id in booked_ids:
+        genre = genre_of.get(tmdb_id, "Unspecified")
+        booked_genres[genre] = booked_genres.get(genre, 0) + 1
+
+    return {"favorite_titles": sorted(m.get("title", "") for m in favorites),
+            "favorite_genres": favorite_genres,
+            "booked_genres": booked_genres}
+
+
+def get_popularity_summary(db, days=30, limit=10):
+    """Aggregated activity: how many confirmed orders each movie got recently (counts only)."""
+    since = utcnow() - timedelta(days=days)
+    rows = list(db["orders"].aggregate([
+        {"$match": {"status": "Confirmed", "createdAt": {"$gte": since}}},
+        {"$group": {"_id": "$tmdb_id", "orders": {"$sum": 1}}},
+        {"$sort": {"orders": -1, "_id": 1}},
+        {"$limit": int(limit)}]))
+    info = {m["tmdb_id"]: m for m in db["movies"].find(
+        {"tmdb_id": {"$in": [r["_id"] for r in rows]}}, {"_id": 0, "tmdb_id": 1, "title": 1, "genre": 1})}
+    return [{"title": info[r["_id"]].get("title", ""), "genre": info[r["_id"]].get("genre", ""),
+             "orders": r["orders"]} for r in rows if r["_id"] in info]
+
+
+def get_recommendation_candidates(db, exclude_ids=()):
+    """The catalog the AI may pick from (running + coming soon). Public movie data only."""
+    query = {"status": {"$in": list(MOVIE_STATUSES)}}
+    if exclude_ids:
+        query["tmdb_id"] = {"$nin": list(exclude_ids)}
+    return [{"tmdb_id": m.get("tmdb_id"), "title": m.get("title", ""), "genre": m.get("genre", ""),
+             "rating": m.get("rating", "NR"), "status": m.get("status", ""),
+             "synopsis": (m.get("description") or "")[:300]}
+            for m in db["movies"].find(query, {"_id": 0}).sort("title", 1)]
+
+
+def build_recommendation_payload(db, user_id=None):
+    """
+    Everything the Recommendation Service is given, in one dictionary:
+      {"preferences": {...}, "popular": [...], "candidates": [...]}
+    Safe to send to an outside AI. Never add user ids, emails, orders or payment data here.
+    """
+    user = get_user_by_id(db["users"], user_id) if user_id else None
+    favorites = (user or {}).get("favorites", [])
+    return {"preferences": get_preference_summary(db, user_id) if user else
+            {"favorite_titles": [], "favorite_genres": {}, "booked_genres": {}},
+            "popular": get_popularity_summary(db),
+            "candidates": get_recommendation_candidates(db, exclude_ids=favorites)}
