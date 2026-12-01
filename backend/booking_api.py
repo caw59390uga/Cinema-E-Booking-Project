@@ -1,15 +1,120 @@
-"""Sprint 3 User & Booking APIs.
+"""Sprint 3 & Final Demo User, Booking, and Checkout APIs.
 
-Implements showtime inspection, seat map retrieval, seat holding, pricing,
-hold transfer upon login, and the login-guarded checkout order summary.
+Implements showtime inspection, seat map retrieval, 5-minute seat holding,
+pricing, hold transfer upon login, saved-card listing, checkout order creation
+with confirmation email delivery, and order history/cancellation.
 """
+import os
+import re
+import smtplib
+import ssl
+from email.message import EmailMessage
+
 from flask import Blueprint, current_app, jsonify, request
 
-from account_security import read_authenticated_user
+from account_security import read_authenticated_user, smtp_ready
 from models import (
-    get_pricing, get_seat_map, get_showtime,
-    hold_seats, release_holds, transfer_holds,
+    cancel_order, create_order, format_user, get_order, get_pricing,
+    get_seat_map, get_showtime, hold_seats, list_orders_for_user,
+    release_holds, transfer_holds,
 )
+
+HOLD_MINUTES = 5
+
+
+def _is_valid_guest_id(value):
+    return isinstance(value, str) and value.startswith("guest_") and 6 < len(value) <= 120
+
+
+def _resolve_holder(db, raw_holder_id=None, allow_none=False):
+    """Resolve holder_id securely: authenticated userId first, or strict guest_ ID."""
+    auth_user = read_authenticated_user(db["users"])
+    if auth_user:
+        return auth_user["userId"], None
+
+    if raw_holder_id is None or raw_holder_id == "":
+        if allow_none:
+            return None, None
+        return None, (jsonify({"error": "A guest session ID or active user session is required."}), 400)
+
+    if not _is_valid_guest_id(raw_holder_id):
+        return None, (jsonify({"error": "Invalid holder_id: unauthenticated sessions must use a 'guest_' prefix."}), 400)
+
+    return raw_holder_id, None
+
+
+def _strip_payment_secrets(payment):
+    """Strip full card_number and cvv before passing payment details to create_order."""
+    if not isinstance(payment, dict):
+        return payment
+    if payment.get("card_id"):
+        return {"card_id": str(payment["card_id"]).strip()}
+
+    raw_number = payment.get("card_number")
+    if raw_number is not None:
+        digits = re.sub(r"\D", "", str(raw_number))
+        last4 = digits[-4:] if len(digits) >= 4 else ""
+    else:
+        last4 = str(payment.get("last4", "")).strip()
+
+    cleaned = {
+        "card_type": payment.get("card_type"),
+        "last4": last4,
+    }
+    if payment.get("expiration_date") is not None:
+        cleaned["expiration_date"] = payment.get("expiration_date")
+    return cleaned
+
+
+def _send_order_confirmation_email(order):
+    """Send order confirmation email via SMTP, or log a demo notice if unconfigured."""
+    to_email = order.get("email")
+    if not to_email:
+        return
+
+    ticket_lines = "\n".join(
+        f"  - Seat {t['seat_id']} ({t['category']}): ${t['price']:.2f} [Ticket #{t['ticket_number']}]"
+        for t in order.get("tickets", [])
+    )
+    pay = order.get("payment") or {}
+    body = (
+        f"Thank you for your Cinema E-Booking order!\n\n"
+        f"Booking Number: {order.get('booking_number')}\n"
+        f"Order ID: {order.get('order_id')}\n"
+        f"Movie: {order.get('movie_title')}\n"
+        f"Showroom: {order.get('showroom_name')}\n"
+        f"Showtime: {order.get('start_time')}\n\n"
+        f"Tickets:\n{ticket_lines}\n\n"
+        f"Subtotal: ${order.get('subtotal', 0):.2f}\n"
+        f"Booking Fee: ${order.get('booking_fee', 0):.2f}\n"
+        f"Tax: ${order.get('tax', 0):.2f}\n"
+        f"Total Paid: ${order.get('total', 0):.2f} "
+        f"({pay.get('card_type', 'Card')} ending in {pay.get('last4', '****')})\n"
+    )
+
+    if not smtp_ready():
+        print(f"\n[DEMO ORDER CONFIRMATION EMAIL] To: {to_email}\n{body}")
+        return
+
+    mail = EmailMessage()
+    mail["From"] = os.getenv("SMTP_USER")
+    mail["To"] = to_email
+    mail["Subject"] = f"Cinema E-Booking Confirmation: {order.get('booking_number')}"
+    mail.set_content(body)
+
+    try:
+        port = int(os.getenv("SMTP_PORT", "587"))
+        if port == 465:
+            with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], port, context=ssl.create_default_context(), timeout=12) as smtp:
+                smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+                smtp.send_message(mail)
+        else:
+            with smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=12) as smtp:
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+                smtp.send_message(mail)
+    except Exception:
+        current_app.logger.exception("Order %s created, but confirmation email delivery failed", order.get("order_id"))
 
 
 def make_booking_blueprint(db):
@@ -23,6 +128,14 @@ def make_booking_blueprint(db):
         except Exception:
             current_app.logger.exception("Unable to load pricing")
             return jsonify({"error": "Unable to load ticket pricing."}), 500
+
+    @bp.get("/cards")
+    def list_saved_cards():
+        """Return the authenticated user's saved payment cards (type, last4, expiry)."""
+        user = read_authenticated_user(db["users"])
+        if user is None:
+            return jsonify({"error": "Please sign in to view saved cards."}), 401
+        return jsonify({"saved_cards": format_user(user).get("saved_cards", [])}), 200
 
     @bp.get("/showtimes/<showtime_id>")
     def showtime_details(showtime_id):
@@ -38,17 +151,11 @@ def make_booking_blueprint(db):
 
     @bp.get("/showtimes/<showtime_id>/seats")
     def seat_map(showtime_id):
-        """Retrieve the seat layout and availability for a showtime.
-        
-        Seats marked 'selected' belong to holder_id (passed as a query parameter
-        or resolved from the active user session). Other taken seats are 'booked'.
-        """
+        """Retrieve the seat layout and availability for a showtime."""
         try:
-            holder_id = request.args.get("holder_id")
-            if not holder_id:
-                auth_user = read_authenticated_user(db["users"])
-                if auth_user:
-                    holder_id = auth_user.get("userId")
+            holder_id, err = _resolve_holder(db, request.args.get("holder_id"), allow_none=True)
+            if err:
+                return err
 
             layout = get_seat_map(db, showtime_id, holder_id=holder_id)
             if layout is None:
@@ -60,26 +167,21 @@ def make_booking_blueprint(db):
 
     @bp.post("/showtimes/<showtime_id>/hold")
     def hold_seats_endpoint(showtime_id):
-        """Reserve seats for a guest or authenticated user session."""
+        """Reserve seats for 5 minutes for a guest or authenticated user session."""
         data = request.get_json(silent=True) or {}
         seat_ids = data.get("seat_ids")
-        holder_id = data.get("holder_id")
 
-        if not holder_id:
-            auth_user = read_authenticated_user(db["users"])
-            if auth_user:
-                holder_id = auth_user.get("userId")
-
-        if not holder_id:
-            return jsonify({"error": "A holder_id or active user session is required."}), 400
+        holder_id, err = _resolve_holder(db, data.get("holder_id"), allow_none=False)
+        if err:
+            return err
 
         if not isinstance(seat_ids, list) or not seat_ids:
             return jsonify({"error": "Please select at least one seat.", "reason": "no_seats"}), 400
 
         try:
-            res = hold_seats(db, showtime_id, holder_id, seat_ids)
+            res = hold_seats(db, showtime_id, holder_id, seat_ids, hold_minutes=HOLD_MINUTES)
             if res.get("ok"):
-                return jsonify({"ok": True, "seats": res.get("seats", [])}), 200
+                return jsonify({"ok": True, "seats": res.get("seats", []), "hold_minutes": HOLD_MINUTES}), 200
 
             reason = res.get("reason")
             reason_map = {
@@ -104,16 +206,11 @@ def make_booking_blueprint(db):
     def release_seats_endpoint(showtime_id):
         """Release held seats for this session/user."""
         data = request.get_json(silent=True) or {}
-        holder_id = data.get("holder_id")
         seat_ids = data.get("seat_ids")
 
-        if not holder_id:
-            auth_user = read_authenticated_user(db["users"])
-            if auth_user:
-                holder_id = auth_user.get("userId")
-
-        if not holder_id:
-            return jsonify({"error": "A holder_id or active user session is required."}), 400
+        holder_id, err = _resolve_holder(db, data.get("holder_id"), allow_none=False)
+        if err:
+            return err
 
         try:
             count = release_holds(db, showtime_id, holder_id, seat_ids)
@@ -124,7 +221,7 @@ def make_booking_blueprint(db):
 
     @bp.post("/booking/transfer-holds")
     def transfer_holds_endpoint():
-        """Transfer holds created by a guest session to the authenticated user."""
+        """Transfer holds created by a guest_ session to the authenticated user."""
         user = read_authenticated_user(db["users"])
         if user is None:
             return jsonify({"error": "Please sign in to transfer held seats."}), 401
@@ -135,6 +232,9 @@ def make_booking_blueprint(db):
 
         if not showtime_id or not guest_session_id:
             return jsonify({"error": "showtime_id and guest_session_id are required."}), 400
+
+        if not _is_valid_guest_id(guest_session_id):
+            return jsonify({"error": "guest_session_id must start with 'guest_'."}), 400
 
         try:
             count = transfer_holds(db, showtime_id, guest_session_id, user["userId"])
@@ -149,11 +249,7 @@ def make_booking_blueprint(db):
 
     @bp.post("/booking/summary")
     def order_summary():
-        """Calculate and return checkout order summary.
-        
-        Requires authentication. Validates ticket counts, calculate subtotals,
-        fees, taxes, and attaches user info so the user can confirm or modify email.
-        """
+        """Calculate and return checkout order summary (login required)."""
         user = read_authenticated_user(db["users"])
         if user is None:
             return jsonify({"error": "Please log in to proceed to checkout."}), 401
@@ -241,5 +337,80 @@ def make_booking_blueprint(db):
         except Exception:
             current_app.logger.exception("Unable to generate order summary")
             return jsonify({"error": "Unable to calculate order summary right now."}), 500
+
+    @bp.post("/orders")
+    def checkout_order():
+        """Confirm checkout, create order from held seats, and send confirmation email."""
+        user = read_authenticated_user(db["users"])
+        if user is None:
+            return jsonify({"error": "Please log in to complete checkout."}), 401
+
+        data = request.get_json(silent=True) or {}
+        showtime_id = data.get("showtime_id")
+        seat_ids = data.get("seat_ids") or []
+        tickets = data.get("tickets") or {}
+        email = data.get("email") or user.get("email")
+        clean_payment = _strip_payment_secrets(data.get("payment"))
+
+        if not showtime_id:
+            return jsonify({"error": "showtime_id is required.", "code": "showtime_not_found"}), 400
+
+        try:
+            order, err = create_order(
+                db, user["userId"], showtime_id, seat_ids, tickets, email, clean_payment
+            )
+            if err:
+                status_code = 409 if err.get("code") == "seats_not_held" else 400
+                return jsonify({"error": err.get("message"), "code": err.get("code")}), status_code
+
+            _send_order_confirmation_email(order)
+            return jsonify({"message": "Order confirmed.", "order": order}), 201
+        except Exception:
+            current_app.logger.exception("Unable to complete checkout")
+            return jsonify({"error": "Unable to complete your order right now."}), 500
+
+    @bp.get("/orders")
+    def list_orders():
+        """Return the authenticated user's order history (newest first)."""
+        user = read_authenticated_user(db["users"])
+        if user is None:
+            return jsonify({"error": "Please log in to view order history."}), 401
+        try:
+            orders = list_orders_for_user(db, user["userId"])
+            return jsonify({"orders": orders}), 200
+        except Exception:
+            current_app.logger.exception("Unable to load order history")
+            return jsonify({"error": "Unable to load order history."}), 500
+
+    @bp.get("/orders/<order_id>")
+    def get_single_order(order_id):
+        """Return a single order belonging to the authenticated user."""
+        user = read_authenticated_user(db["users"])
+        if user is None:
+            return jsonify({"error": "Please log in to view this order."}), 401
+        try:
+            order = get_order(db, order_id, user["userId"])
+            if not order:
+                return jsonify({"error": "Order not found."}), 404
+            return jsonify({"order": order}), 200
+        except Exception:
+            current_app.logger.exception("Unable to load order %s", order_id)
+            return jsonify({"error": "Unable to load order."}), 500
+
+    @bp.post("/orders/<order_id>/cancel")
+    def cancel_user_order(order_id):
+        """Cancel an order up to 60 minutes before showtime."""
+        user = read_authenticated_user(db["users"])
+        if user is None:
+            return jsonify({"error": "Please log in to cancel an order."}), 401
+        try:
+            order, err = cancel_order(db, order_id, user["userId"])
+            if err:
+                status_code = 404 if err.get("code") == "not_found" else 400
+                return jsonify({"error": err.get("message"), "code": err.get("code")}), status_code
+            return jsonify({"message": "Order cancelled.", "order": order}), 200
+        except Exception:
+            current_app.logger.exception("Unable to cancel order %s", order_id)
+            return jsonify({"error": "Unable to cancel order right now."}), 500
 
     return bp

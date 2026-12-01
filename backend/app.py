@@ -9,7 +9,8 @@ from dotenv import load_dotenv
 from models import (
     format_movie, format_user, create_user, get_user_by_email, get_user_by_id,
     set_address, add_card, delete_card, add_favorite, remove_favorite,
-    get_favorite_movies, ensure_indexes, showtimes_by_movie
+    get_favorite_movies, ensure_indexes, showtimes_by_movie,
+    search_movies as query_movies
 )
 from security import (
     hash_password, verify_password, generate_token, hash_token
@@ -46,12 +47,31 @@ ensure_indexes(db)
 @app.route('/api/movies', methods=['GET'])
 def get_movies():
     try:
-        status_filter = request.args.get('status')
-        query = {}
-        if status_filter:
-            query["status"] = {"$regex": f"^{status_filter}$", "$options": "i"}
-            
-        movies = list(movies_collection.find(query, {"_id": 0}))
+        title_q = request.args.get('title')
+        genre_q = request.args.get('genre')
+        status_q = request.args.get('status')
+        date_q = request.args.get('date') or request.args.get('show_date')
+        raw_tz = request.args.get('tz_offset_minutes', '0')
+        try:
+            tz_offset = int(raw_tz)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid tz_offset_minutes."}), 400
+
+        if any(v is not None and str(v).strip() != '' for v in (title_q, genre_q, status_q, date_q)):
+            try:
+                movies = query_movies(
+                    db,
+                    title=title_q,
+                    genre=genre_q,
+                    status=status_q,
+                    show_date=date_q,
+                    tz_offset_minutes=tz_offset,
+                )
+            except ValueError as ve:
+                return jsonify({"error": str(ve)}), 400
+        else:
+            movies = list(movies_collection.find({}, {"_id": 0}))
+
         ids = [m["tmdb_id"] for m in movies if "tmdb_id" in m]
         st_map = showtimes_by_movie(db, ids)
         return jsonify([format_movie(m, st_map.get(m.get("tmdb_id"))) for m in movies]), 200
@@ -62,12 +82,31 @@ def get_movies():
 @app.route('/api/movies/search', methods=['GET'])
 def search_movies():
     try:
-        title_query = request.args.get('title', '').strip()
-        if not title_query:
+        title_q = request.args.get('title', '').strip() or None
+        genre_q = request.args.get('genre', '').strip() or None
+        status_q = request.args.get('status', '').strip() or None
+        date_q = (request.args.get('date') or request.args.get('show_date') or '').strip() or None
+        raw_tz = request.args.get('tz_offset_minutes', '0')
+        try:
+            tz_offset = int(raw_tz)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid tz_offset_minutes."}), 400
+
+        if not any([title_q, genre_q, status_q, date_q]):
             return jsonify([]), 200
 
-        query = {"title": {"$regex": title_query, "$options": "i"}}
-        movies = list(movies_collection.find(query, {"_id": 0}))
+        try:
+            movies = query_movies(
+                db,
+                title=title_q,
+                genre=genre_q,
+                status=status_q,
+                show_date=date_q,
+                tz_offset_minutes=tz_offset,
+            )
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
         ids = [m["tmdb_id"] for m in movies if "tmdb_id" in m]
         st_map = showtimes_by_movie(db, ids)
         return jsonify([format_movie(m, st_map.get(m.get("tmdb_id"))) for m in movies]), 200
@@ -207,6 +246,14 @@ def update_profile(user_id):
     return jsonify({"message": "Profile updated successfully.", "user": format_user(updated_user)}), 200
 
 
+@app.route('/api/users/<user_id>/cards', methods=['GET'])
+def get_user_cards(user_id):
+    user = get_user_by_id(users_collection, user_id)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    return jsonify({"saved_cards": format_user(user).get("saved_cards", [])}), 200
+
+
 @app.route('/api/users/<user_id>/cards', methods=['POST'])
 def add_user_card(user_id):
     """TC7: Adds payment card. Enforces max limit of 3 cards."""
@@ -288,7 +335,7 @@ def protect_private_user_routes():
     if request.method == "OPTIONS":
         return None  # Allow preflight requests without authentication
     protected = {
-        'get_profile', 'update_profile', 'add_user_card', 'remove_user_card',
+        'get_profile', 'update_profile', 'get_user_cards', 'add_user_card', 'remove_user_card',
         'get_favorites', 'add_fav', 'remove_fav', 'change_account_password'
     }
     if request.endpoint in protected:
