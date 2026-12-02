@@ -1,0 +1,19 @@
+/* Final-demo additions: scoped to new search, card and booking widgets. */
+.demo-filter-tools { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding: 0 0 24px; color:#ddd; }
+.demo-filter-tools input[type="date"] { background:#1c1c21; color:#fff; border:1px solid #44434c; border-radius:9px; padding:10px 12px; color-scheme:dark; }
+.demo-clear-filter { background:transparent; border:1px solid #57545c; color:#eac07b; border-radius:9px; padding:10px; cursor:pointer; }
+.demo-hold { display:flex; align-items:center; gap:9px; padding:13px 15px; margin:14px 0; background:#18271e; border:1px solid #4e9362; border-radius:9px; color:#d4f1dd; font-weight:600; }
+.demo-hold-warning { background:#332716; border-color:#da9b35; color:#ffe2aa; }
+.demo-card-options { display:grid; gap:12px; border:1px solid #373741; border-radius:10px; padding:16px; margin:20px 0; }
+.demo-card-options legend { font-weight:700; padding:0 8px; }
+.demo-card-options label { display:flex; align-items:center; gap:10px; cursor:pointer; }
+.demo-card-options input { accent-color:#efb949; }
+.demo-card-fields { margin:18px 0; }
+.demo-card-fields select { background:#1b1b20; color:#fff; border:1px solid #494650; padding:12px; border-radius:8px; }
+.demo-field-error { color:#ff9e9e; font-size:.86rem; margin-top:4px; display:block; }
+.demo-confirmation { text-align:left; }
+.demo-confirmation > h2 { font-family:Georgia,serif; font-size:clamp(1.6rem,4vw,2.7rem); }
+.demo-confirm-icon { color:#8de39d; margin:0 auto 15px; text-align:center; }
+.demo-booking-number { margin:20px 0; padding:17px; background:#242127; border:1px solid #56515b; border-radius:10px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+.demo-booking-number strong { color:#f7bc53; letter-spacing:.08em; font-size:1.18rem; }
+@media(max-width:620px){ .demo-filter-tools{align-items:stretch;flex-direction:column;} .demo-filter-tools input{width:100%;} }

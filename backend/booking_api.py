@@ -15,11 +15,22 @@ from flask import Blueprint, current_app, jsonify, request
 from account_security import read_authenticated_user, smtp_ready
 from models import (
     cancel_order, create_order, format_user, get_order, get_pricing,
-    get_seat_map, get_showtime, hold_seats, list_orders_for_user,
+    get_seat_map, get_showtime, hold_seats, list_orders_for_user, iso_utc,
     release_holds, transfer_holds,
 )
 
 HOLD_MINUTES = 5
+
+
+def _holder_hold_expiry(db, showtime_id, holder_id):
+    """Earliest server-side expiry among this visitor's held seats, or None."""
+    if not holder_id:
+        return None
+    record = db["bookings"].find_one(
+        {"showtimeId": showtime_id, "holderId": holder_id, "status": "held",
+         "expiresAt": {"$exists": True}},
+        {"expiresAt": 1, "_id": 0}, sort=[("expiresAt", 1)])
+    return iso_utc(record.get("expiresAt")) if record else None
 
 
 def _is_valid_guest_id(value):
@@ -160,6 +171,7 @@ def make_booking_blueprint(db):
             layout = get_seat_map(db, showtime_id, holder_id=holder_id)
             if layout is None:
                 return jsonify({"error": "Showtime not found."}), 404
+            layout["hold_expires_at"] = _holder_hold_expiry(db, showtime_id, holder_id)
             return jsonify(layout), 200
         except Exception:
             current_app.logger.exception("Unable to load seat map")
@@ -181,7 +193,9 @@ def make_booking_blueprint(db):
         try:
             res = hold_seats(db, showtime_id, holder_id, seat_ids, hold_minutes=HOLD_MINUTES)
             if res.get("ok"):
-                return jsonify({"ok": True, "seats": res.get("seats", []), "hold_minutes": HOLD_MINUTES}), 200
+                return jsonify({"ok": True, "seats": res.get("seats", []),
+                                "hold_minutes": HOLD_MINUTES,
+                                "expires_at": _holder_hold_expiry(db, showtime_id, holder_id)}), 200
 
             reason = res.get("reason")
             reason_map = {
