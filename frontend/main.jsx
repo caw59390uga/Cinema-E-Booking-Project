@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import "./styles.css";
 import "./integration.css";
+import "./FinalDemo.css";
 import AccountPages from "./AccountPages.jsx";
 import LoginPage from "./Loginpage.jsx";
 import AdminHome from "./AdminHome.jsx";
@@ -92,6 +93,8 @@ function App() {
   const [status, setStatus] = useState("Currently Running");
   const [genre, setGenre] = useState("All");
   const [search, setSearch] = useState("");
+  const [showDate, setShowDate] = useState("");
+  const searchSequence = useRef(0);
   const [selected, setSelected] = useState(null);
   const [bookingMovie, setBookingMovie] = useState(null);
   const [bookingShowtimeId, setBookingShowtimeId] = useState(null);
@@ -99,56 +102,53 @@ function App() {
   const [error, setError] = useState("");
 
   async function fetchMovies(url) {
+    const sequence = ++searchSequence.current;
     setLoading(true);
     setError("");
-
     try {
       const res = await fetch(url);
-
-      if (!res.ok) {
-        throw new Error(`Request failed (${res.status})`);
-      }
-
-      setMovies(await res.json());
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+      if (sequence === searchSequence.current) setMovies(data);
     } catch (err) {
-      setError(
-        "Could not connect to the Flask API. Make sure app.py is running on port 5000."
-      );
+      if (sequence !== searchSequence.current) return;
+      setError(err.message || "Could not connect to the Flask API.");
       setMovies([]);
     } finally {
-      setLoading(false);
+      if (sequence === searchSequence.current) setLoading(false);
     }
   }
 
+  // Combined title + genre + local show date. Ignore stale API responses.
   useEffect(() => {
-    if (search.trim()) {
-      const timer = setTimeout(() => {
-        fetchMovies(
-          `${API_BASE}/movies/search?title=${encodeURIComponent(
-            search.trim()
-          )}`
-        );
-      }, 250);
-
-      return () => clearTimeout(timer);
-    }
-
-    if (genre !== "All") {
-      fetchMovies(
-        `${API_BASE}/movies/filter?genre=${encodeURIComponent(genre)}`
-      );
-    } else {
-      fetchMovies(
-        `${API_BASE}/movies?status=${encodeURIComponent(status)}`
-      );
-    }
-  }, [status, genre, search]);
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams();
+      if (search.trim()) params.set("title", search.trim());
+      if (genre !== "All") params.set("genre", genre);
+      if (showDate) {
+        params.set("date", showDate);
+        const [year, month, day] = showDate.split("-").map(Number);
+        const localDate = new Date(year, month - 1, day, 12, 0, 0);
+        params.set("tz_offset_minutes", String(localDate.getTimezoneOffset()));
+      }
+      if (!search.trim()) params.set("status", status);
+      const path = (search.trim() || genre !== "All" || showDate)
+        ? `/movies/search?${params.toString()}`
+        : `/movies?status=${encodeURIComponent(status)}`;
+      fetchMovies(`${API_BASE}${path}`);
+    }, search.trim() ? 250 : 0);
+    return () => {
+      clearTimeout(timer);
+      ++searchSequence.current;
+    };
+  }, [status, genre, search, showDate]);
 
   const featured = useMemo(() => movies[0], [movies]);
 
   function changeStatus(next) {
     setSearch("");
     setGenre("All");
+    setShowDate("");
     setStatus(next);
   }
 
@@ -281,6 +281,7 @@ function App() {
             onClick={() => {
               setSearch("");
               setGenre("All");
+              setShowDate("");
               setStatus("Currently Running");
             }}
           >
@@ -294,7 +295,7 @@ function App() {
             <button
               className={
                 status === "Currently Running" &&
-                !search &&
+                !search && !showDate &&
                 genre === "All"
                   ? "active"
                   : ""
@@ -307,7 +308,7 @@ function App() {
             <button
               className={
                 status === "Coming Soon" &&
-                !search &&
+                !search && !showDate &&
                 genre === "All"
                   ? "active"
                   : ""
@@ -369,7 +370,7 @@ function App() {
 
       <main>
 
-        {!search && genre === "All" && featured && (
+        {!search && !showDate && genre === "All" && featured && (
           <section className="hero">
             <div
               className="hero-backdrop"
@@ -422,12 +423,12 @@ function App() {
           <div className="section-top">
             <div>
               <p className="section-kicker">
-                {search ? "RESULTS" : "EXPLORE"}
+                {search || showDate ? "RESULTS" : "EXPLORE"}
               </p>
 
               <h2>
-                {search
-                  ? `Search results for "${search}"`
+                {search || showDate || genre !== "All"
+                  ? "Matching movies"
                   : status}
               </h2>
             </div>
@@ -453,13 +454,22 @@ function App() {
                 }`}
                 onClick={() => {
                   setGenre(g);
-                  setSearch("");
                 }}
               >
                 {g}
               </button>
             ))}
 
+          </div>
+          <div className="demo-filter-tools">
+            <label htmlFor="cinema-show-date">Show date</label>
+            <input id="cinema-show-date" type="date" value={showDate}
+              onChange={(event) => setShowDate(event.target.value)} />
+            {showDate && <button type="button" className="demo-clear-filter"
+              onClick={() => setShowDate("")}>Clear date</button>}
+            {(search || genre !== "All" || showDate) &&
+              <button type="button" className="demo-clear-filter"
+                onClick={() => { setSearch(""); setGenre("All"); setShowDate(""); }}>Reset filters</button>}
           </div>
 
           {loading ? (

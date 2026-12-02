@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import "./BookingPageExtras.css";
 import "./BookingPageLive.css";
+import "./FinalDemo.css";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000/api";
 const MAX_TICKETS = 8;
@@ -12,6 +13,20 @@ const TICKET_ORDER = ["Adult", "Child", "Senior"];
 const DRAFT_KEY = "cinema_booking_draft";
 const GUEST_KEY = "cinema_guest_id";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const CARD_TYPES = ["Visa", "Mastercard", "Amex", "Discover"];
+const holdClock = (seconds) => `${pad(Math.floor(seconds / 60))}:${pad(seconds % 60)}`;
+function cardExpired(expiry) {
+  const match = /^(0[1-9]|1[0-2])\/(\d{2})$/.exec(expiry || "");
+  if (!match) return true;
+  const now = new Date();
+  return 2000 + Number(match[2]) < now.getFullYear() ||
+    (2000 + Number(match[2]) === now.getFullYear() && Number(match[1]) < now.getMonth() + 1);
+}
+function expiresMillis(value) {
+  const time = value ? Date.parse(value) : NaN;
+  return Number.isFinite(time) ? time : null;
+}
+
 
 /* ---------- small helpers ---------- */
 
@@ -114,12 +129,23 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const [paymentNote, setPaymentNote] = useState(false);
+  const [holdExpiresAt, setHoldExpiresAt] = useState(null);
+  const [holdRemaining, setHoldRemaining] = useState(null);
+  const [savedCards, setSavedCards] = useState([]);
+  const [cardLoading, setCardLoading] = useState(false);
+  const [cardError, setCardError] = useState("");
+  const [paymentMode, setPaymentMode] = useState("new");
+  const [selectedCardId, setSelectedCardId] = useState("");
+  const [newCard, setNewCard] = useState({ cardholder_name: "", card_type: "Visa",
+    card_number: "", expiration_date: "", cvv: "" });
+  const [paymentErrors, setPaymentErrors] = useState({});
+  const [confirmedOrder, setConfirmedOrder] = useState(null);
   const [transferring, setTransferring] = useState(Boolean(draft?.pendingLogin));
 
   const selectedRef = useRef([]);
   const holdQueue = useRef(Promise.resolve());
   const transferRan = useRef(false);
+  const paymentInFlight = useRef(false);
 
   function setSeats(next) {
     selectedRef.current = next;
@@ -157,6 +183,7 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
       const error = new Error(data.error || `Request failed (${response.status}).`);
       error.status = response.status;
       error.reason = data.reason;
+      error.code = data.code;
       throw error;
     }
     return data;
@@ -181,6 +208,7 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
       const query = loggedIn ? "" : `?holder_id=${enc(guestId)}`;
       const data = await request(`/showtimes/${enc(id)}/seats${query}`);
       setSeatData(data);
+      setHoldExpiresAt(expiresMillis(data.hold_expires_at));
       const mine = (data.seats || []).filter((s) => s.status === "selected").map((s) => s.seat_id);
       setSeats(mine);
       if (mine.length) {
@@ -259,10 +287,12 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
       try {
         if (next.length === 0) {
           await request(`/showtimes/${enc(showtimeId)}/release`, { method: "POST", body: ownerBody });
+          setHoldExpiresAt(null);
         } else {
-          await request(`/showtimes/${enc(showtimeId)}/hold`, {
+          const hold = await request(`/showtimes/${enc(showtimeId)}/hold`, {
             method: "POST", body: { seat_ids: next, ...ownerBody },
           });
+          setHoldExpiresAt(expiresMillis(hold.expires_at));
         }
       } catch (err) {
         setNotice(err.message);
@@ -271,6 +301,47 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
     });
     return holdQueue.current;
   }, [request, showtimeId, ownerBody, loadSeats]);
+
+  // The server returns the actual expiry timestamp, including after login or reload.
+  useEffect(() => {
+    if (!holdExpiresAt || step === "confirmed") {
+      setHoldRemaining(null);
+      return;
+    }
+    function tick() {
+      const remaining = Math.max(0, Math.ceil((holdExpiresAt - Date.now()) / 1000));
+      setHoldRemaining(remaining);
+      if (remaining === 0) {
+        setHoldExpiresAt(null);
+        setSummary(null);
+        setStep("select");
+        setNotice("Your 5-minute seat hold expired. Please select available seats again.");
+        loadSeats(showtimeId);
+      }
+    }
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [holdExpiresAt, step, showtimeId, loadSeats]);
+
+  // Saved cards are always masked and scoped to the signed-in account.
+  useEffect(() => {
+    if (step !== "payment" || !loggedIn) return;
+    let active = true;
+    setCardLoading(true);
+    setCardError("");
+    request("/cards").then((data) => {
+      if (!active) return;
+      const cards = Array.isArray(data.saved_cards) ? data.saved_cards : [];
+      setSavedCards(cards);
+      const valid = cards.find((card) => !cardExpired(card.expiration_date));
+      setSelectedCardId(valid?.card_id || "");
+      setPaymentMode(valid ? "saved" : "new");
+    }).catch((error) => {
+      if (active) { setCardError(error.message); setPaymentMode("new"); }
+    }).finally(() => { if (active) setCardLoading(false); });
+    return () => { active = false; };
+  }, [step, loggedIn, request]);
 
   /* ----- actions ----- */
 
@@ -282,6 +353,7 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
         request(`/showtimes/${enc(old)}/release`, { method: "POST", body: ownerBody }).catch(() => {}));
     }
     setSeats([]);
+    setHoldExpiresAt(null);
     setNotice("");
     setShowtimeId(id);
   }
@@ -360,6 +432,71 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
     }
     setNotice("");
     setStep("payment");
+  }
+
+  async function submitPayment(event) {
+    event.preventDefault();
+    if (paymentInFlight.current || busy) return;
+    if (!loggedIn) { setNotice("Sign in to complete your booking."); return; }
+    if (!holdExpiresAt || holdExpiresAt <= Date.now()) {
+      setNotice("Your seat hold expired. Please select your seats again.");
+      setStep("select");
+      loadSeats(showtimeId);
+      return;
+    }
+    let payment;
+    const errors = {};
+    if (paymentMode === "saved") {
+      const valid = savedCards.find((c) => c.card_id === selectedCardId && !cardExpired(c.expiration_date));
+      if (!valid) errors.card = "Select a valid saved card.";
+      else payment = { card_id: valid.card_id };
+    } else {
+      const digits = newCard.card_number.replace(/\D/g, "");
+      if (digits.length < 13 || digits.length > 19) errors.card_number = "Enter a 13–19 digit fictional test number.";
+      if (!newCard.cardholder_name.trim()) errors.cardholder_name = "Enter a test cardholder name.";
+      if (cardExpired(newCard.expiration_date)) errors.expiration_date = "Enter a valid, future expiry (MM/YY).";
+      if (!/^\d{3,4}$/.test(newCard.cvv)) errors.cvv = "Enter a 3–4 digit demo CVV.";
+      if (!CARD_TYPES.includes(newCard.card_type)) errors.card_type = "Select a card type.";
+      if (!Object.keys(errors).length) {
+        // Send only metadata. Never transmit/store a full PAN or CVV for a demo order.
+        payment = { card_type: newCard.card_type, last4: digits.slice(-4),
+          expiration_date: newCard.expiration_date };
+      }
+    }
+    setPaymentErrors(errors);
+    if (Object.keys(errors).length) return;
+    paymentInFlight.current = true;
+    setBusy(true);
+    setNotice("");
+    try {
+      await holdQueue.current;
+      const tickets = Object.fromEntries(Object.entries(ticketCounts).filter(([, count]) => count > 0));
+      const result = await request("/orders", {
+        method: "POST", body: {
+          showtime_id: showtimeId, seat_ids: [...selectedRef.current],
+          tickets, email: email.trim(), payment,
+        },
+      });
+      if (!result.order?.booking_number || !result.order?.tickets?.length) {
+        throw new Error("The server did not return a confirmed order. Check order history before retrying.");
+      }
+      setConfirmedOrder(result.order);
+      setNewCard({ cardholder_name: "", card_type: "Visa", card_number: "", expiration_date: "", cvv: "" });
+      setHoldExpiresAt(null);
+      setSeats([]);
+      clearDraft();
+      setStep("confirmed");
+    } catch (error) {
+      setNotice(error.message || "Unable to confirm your order.");
+      if (error.code === "seats_not_held" || error.status === 409) {
+        setStep("select");
+        setHoldExpiresAt(null);
+        loadSeats(showtimeId);
+      }
+    } finally {
+      paymentInFlight.current = false;
+      setBusy(false);
+    }
   }
 
   function leave() {
@@ -539,6 +676,9 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
                     </div>
                   </div>
 
+                  {holdRemaining !== null && <div className={`demo-hold ${holdRemaining <= 60 ? "demo-hold-warning" : ""}`} role="status">
+                    <Clock3 size={17} /> Seats held for {holdClock(holdRemaining)} more. Complete checkout before the timer ends.
+                  </div>}
                   {seatLoading && !seatData ? (
                     <p className="booking-muted" role="status">Loading seat map…</p>
                   ) : seatError ? (
@@ -588,6 +728,11 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
                   </div>
                 </div>
               </>}
+
+              {holdRemaining !== null && step !== "select" && step !== "confirmed" &&
+                <div className={`demo-hold ${holdRemaining <= 60 ? "demo-hold-warning" : ""}`} role="status">
+                  <Clock3 size={18} /> Seat hold expires in <strong>{holdClock(holdRemaining)}</strong>
+                </div>}
 
               {step === "summary" && summary && (
                 <form className="booking-section" onSubmit={continueToPayment}>
@@ -649,35 +794,101 @@ export default function BookingPage({ movie, onBack, auth, navigate, notify, ini
               )}
 
               {step === "payment" && summary && (
-                <section className="booking-section payment-mockup">
+                <section className="booking-section demo-payment">
                   <div className="booking-section-title">
                     <CreditCard size={19} />
-                    <div><h2>Payment (Demo)</h2><p>Mockup only — no actual payment is processed.</p></div>
+                    <div><h2>Payment (Final Demo)</h2><p>Select a saved card or enter fictional test card details.</p></div>
                   </div>
-                  <p className="demo-warning">Use fictional test details only. Do not enter a real card number or CVV.</p>
-                  <p className="booking-muted">Confirmation will be sent to <strong>{email.trim()}</strong>.</p>
-                  <div className="payment-summary-line"><span>Amount due</span><strong>{money(summary.grand_total)}</strong></div>
-                  <form onSubmit={(e) => { e.preventDefault(); setPaymentNote(true); }}>
-                    <div className="input-grid">
-                      <label>Cardholder name<input placeholder="Demo Customer" required autoComplete="off" /></label>
-                      <label>Demo card number<input placeholder="4242 4242 4242 4242" inputMode="numeric" pattern="[0-9 ]{13,23}" required autoComplete="off" /></label>
-                      <label>Expiration (MM/YY)<input placeholder="12/30" pattern="(0[1-9]|1[0-2])/[0-9]{2}" required autoComplete="off" /></label>
-                      <label>Demo CVV<input placeholder="123" inputMode="numeric" pattern="[0-9]{3,4}" required autoComplete="off" /></label>
-                    </div>
-                    {paymentNote && (
-                      <p className="booking-notice" role="status">
-                        <CheckCircle2 size={16} /> Payment processing and the final order confirmation are part of the final demo.
-                      </p>
-                    )}
+                  <p className="demo-warning">This is a simulated payment. Do not use real card details; no bank payment is processed.</p>
+                  <p className="booking-muted">Confirmation email: <strong>{email.trim()}</strong></p>
+                  <div className="payment-summary-line"><span>Total due</span><strong>{money(summary.grand_total)}</strong></div>
+                  {cardLoading && <p className="booking-muted" role="status">Loading saved cards…</p>}
+                  {cardError && <p role="alert" className="booking-notice booking-notice-error">Saved cards unavailable: {cardError}. You can enter a demo card instead.</p>}
+                  <form onSubmit={submitPayment} noValidate>
+                    {savedCards.length > 0 && <fieldset className="demo-card-options">
+                      <legend>Payment method</legend>
+                      {savedCards.map((card) => {
+                        const expired = cardExpired(card.expiration_date);
+                        return <label key={card.card_id}>
+                          <input type="radio" name="payment-mode" value={card.card_id}
+                            checked={paymentMode === "saved" && selectedCardId === card.card_id}
+                            disabled={expired || busy}
+                            onChange={() => { setPaymentMode("saved"); setSelectedCardId(card.card_id); setPaymentErrors({}); }} />
+                          <span>{card.card_type} ending in •••• {card.last4} · {card.expiration_date}{expired ? " (expired)" : ""}</span>
+                        </label>;
+                      })}
+                      <label>
+                        <input type="radio" name="payment-mode" value="new"
+                          checked={paymentMode === "new"} disabled={busy}
+                          onChange={() => { setPaymentMode("new"); setPaymentErrors({}); }} />
+                        <span>Use a different demo card</span>
+                      </label>
+                    </fieldset>}
+                    {paymentErrors.card && <p className="demo-field-error" role="alert">{paymentErrors.card}</p>}
+                    {paymentMode === "new" && <div className="input-grid demo-card-fields">
+                      <label>Cardholder name
+                        <input value={newCard.cardholder_name} autoComplete="off" placeholder="Demo Customer"
+                          onChange={(e) => setNewCard((v) => ({ ...v, cardholder_name: e.target.value }))} />
+                        {paymentErrors.cardholder_name && <small className="demo-field-error">{paymentErrors.cardholder_name}</small>}
+                      </label>
+                      <label>Card type
+                        <select value={newCard.card_type} onChange={(e) => setNewCard((v) => ({ ...v, card_type: e.target.value }))}>
+                          {CARD_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
+                        </select>
+                      </label>
+                      <label>Fictional demo card number
+                        <input value={newCard.card_number} placeholder="4242 4242 4242 4242" inputMode="numeric" autoComplete="off"
+                          maxLength={23} onChange={(e) => setNewCard((v) => ({ ...v, card_number: e.target.value }))} />
+                        {paymentErrors.card_number && <small className="demo-field-error">{paymentErrors.card_number}</small>}
+                      </label>
+                      <label>Expiry (MM/YY)
+                        <input value={newCard.expiration_date} placeholder="12/29" maxLength={5} autoComplete="off"
+                          onChange={(e) => setNewCard((v) => ({ ...v, expiration_date: e.target.value }))} />
+                        {paymentErrors.expiration_date && <small className="demo-field-error">{paymentErrors.expiration_date}</small>}
+                      </label>
+                      <label>Fictional demo CVV
+                        <input value={newCard.cvv} placeholder="123" maxLength={4} inputMode="numeric" autoComplete="off"
+                          onChange={(e) => setNewCard((v) => ({ ...v, cvv: e.target.value }))} />
+                        {paymentErrors.cvv && <small className="demo-field-error">{paymentErrors.cvv}</small>}
+                      </label>
+                    </div>}
                     <div className="payment-actions">
-                      <button type="button" className="back-button" onClick={() => { setPaymentNote(false); setStep("summary"); }}>
+                      <button type="button" className="back-button" disabled={busy} onClick={() => { setPaymentErrors({}); setStep("summary"); }}>
                         Back to order summary
                       </button>
-                      <button type="submit" className="confirm-booking">
-                        Submit Payment (Demo) — {money(summary.grand_total)}
+                      <button type="submit" className="confirm-booking" disabled={busy || cardLoading || !holdExpiresAt || holdRemaining === 0}>
+                        {busy ? "Confirming order…" : `Confirm Demo Order — ${money(summary.grand_total)}`}
                       </button>
                     </div>
                   </form>
+                </section>
+              )}
+
+              {step === "confirmed" && confirmedOrder && (
+                <section className="booking-section demo-confirmation" role="status">
+                  <div className="demo-confirm-icon"><CheckCircle2 size={38} /></div>
+                  <p className="section-kicker">BOOKING CONFIRMED</p>
+                  <h2>Your tickets are booked.</h2>
+                  <p className="booking-muted">Demo checkout recorded in the cinema database. No real payment was charged.</p>
+                  <div className="demo-booking-number">Booking number <strong>{confirmedOrder.booking_number}</strong></div>
+                  <div className="order-lines">
+                    <div className="summary-row"><span>Movie</span><strong>{confirmedOrder.movie_title}</strong></div>
+                    <div className="summary-row"><span>Screen</span><strong>{confirmedOrder.showroom_name}</strong></div>
+                    <div className="summary-row"><span>Showtime</span><strong>{dayLabel(confirmedOrder.start_time)} · {timeLabel(confirmedOrder.start_time)}</strong></div>
+                    <div className="summary-divider" />
+                    {confirmedOrder.tickets.map((t) => <div className="summary-row" key={t.ticket_number}>
+                      <span>Ticket {t.ticket_number}: {t.category} · Seat {t.seat_id}</span>
+                      <strong>{money(t.price)}</strong>
+                    </div>)}
+                    <div className="summary-divider" />
+                    <div className="summary-row"><span>Subtotal</span><strong>{money(confirmedOrder.subtotal)}</strong></div>
+                    <div className="summary-row"><span>Booking fee</span><strong>{money(confirmedOrder.booking_fee)}</strong></div>
+                    <div className="summary-row"><span>Tax</span><strong>{money(confirmedOrder.tax)}</strong></div>
+                    <div className="summary-total"><span>Total</span><strong>{money(confirmedOrder.total)}</strong></div>
+                  </div>
+                  <p className="booking-muted">Confirmation address: {confirmedOrder.email}</p>
+                  <p className="booking-muted">Payment method: {confirmedOrder.payment?.card_type || "Card"} ending in {confirmedOrder.payment?.last4 || "••••"}</p>
+                  <div className="payment-actions"><button type="button" className="confirm-booking" onClick={leave}>Back to Movies</button></div>
                 </section>
               )}
             </section>
