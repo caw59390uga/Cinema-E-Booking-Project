@@ -15,6 +15,8 @@ import FavoritesPage from "./FavoritesPage.jsx";
 import HeartButton from "./HeartButton.jsx";
 import useAuth from "./hooks/useAuth.js";
 import BookingPage from "./BookingPage.jsx";
+import OrderHistoryPage from "./OrderHistoryPage.jsx";
+import Recommendations from "./Recommendations.jsx";
 const API_BASE =
   import.meta.env.VITE_API_URL || "http://127.0.0.1:5000/api";
 
@@ -207,7 +209,33 @@ function App() {
 
   function renderPage() {
     const waiting = auth.initializing;
+    
+    if (path === "/orders") {
+      if (waiting) {
+        return (
+          <PageMessage text="Restoring your session..." />
+        );
+      }
 
+      if (!auth.isAuthenticated) {
+        return (
+          <Redirect
+            to="/login"
+            navigate={navigate}
+            notice="Please sign in to view your orders."
+            notify={showToast}
+          />
+        );
+      }
+
+      return (
+        <OrderHistoryPage
+          auth={auth}
+          navigate={navigate}
+        />
+      );
+    }
+    
     // Account pages: register / verify / forgot / reset are public,
     // the profile page needs a login.
     if (path.startsWith("/account/")) {
@@ -349,8 +377,15 @@ function App() {
                   onClick={() => navigate("/favorites")}>
                   <Heart size={13} /> Favorites
                 </button>
+                
+                <button className="account-navbar-link" type="button"
+                  onClick={() => navigate("/orders")}>
+                  <Film size={13} /> Order History
+                </button>
+                
                 <button className="account-navbar-link" type="button"
                   onClick={() => navigate("/account/profile")}>Profile</button>
+                
                 <button className="account-navbar-link" type="button"
                   onClick={handleLogout}>
                   <LogOut size={13} /> Logout
@@ -416,6 +451,16 @@ function App() {
 
             </div>
           </section>
+        )}
+          {path === "/" &&
+            auth.isAuthenticated &&
+            !search &&
+            !showDate &&
+            genre === "All" && (
+            <Recommendations
+              auth={auth}
+              navigate={navigate}
+             />
         )}
 
         <section className="catalog">
