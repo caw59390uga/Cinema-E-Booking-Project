@@ -652,6 +652,10 @@ function MovieModal({ movie, onClose, onBook, isFavorite, signedIn, onToggleFavo
     };
   }, [onClose]);
 
+  const embedUrl = movie.trailer_url
+    ? movie.trailer_url.replace("watch?v=", "embed/")
+    : "";
+
   return (
     <div
       className="modal-backdrop"
@@ -713,6 +717,22 @@ function MovieModal({ movie, onClose, onBook, isFavorite, signedIn, onToggleFavo
             {movie.description ||
               "No description available."}
           </p>
+	{embedUrl && (
+            <div className="trailer-embed" style={{ marginTop: "20px" }}>
+              <h3 style={{ fontSize: "13px", marginBottom: "10px" }}>Trailer</h3>
+              <iframe
+                width="100%"
+                height="315"
+                src={embedUrl}
+                title={`${movie.title} Trailer`}
+                frameBorder="0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
+                style={{ borderRadius: "10px", border: "1px solid #303035" }}
+              />
+            </div>
+          )}
 
           <div className="showtimes">
 
