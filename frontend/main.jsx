@@ -783,13 +783,13 @@ function MovieModal({ movie, onClose, onBook, isFavorite, signedIn, onToggleFavo
 
             <h3>Upcoming Showtimes</h3>
 
-            <div className="times">
+            <div className="times" style={{ maxHeight: "220px", overflowY: "auto" }}>
 
               {(movie.showtimes || []).length === 0 && (
                 <p className="description">No showtimes scheduled yet.</p>
               )}
 
-              {(movie.showtimes || []).slice(0, 8).map((st) => (
+              {(movie.showtimes || []).map((st) => (
                 <button
                   key={st.showtime_id}
                   onClick={() => onBook(st.showtime_id)}
